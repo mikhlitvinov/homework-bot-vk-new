@@ -3,6 +3,7 @@ import os
 import random
 import sys
 import time
+from http import HTTPStatus
 
 import requests
 import vk_api
@@ -16,6 +17,7 @@ VK_TOKEN = os.getenv('VK_TOKEN')
 VK_USER_ID = os.getenv('VK_USER_ID')
 
 RETRY_PERIOD = 600
+RETRY_PERIOD_IN_SECONDS = RETRY_PERIOD
 ENDPOINT = 'https://practicum.yandex.ru/api/user_api/homework_statuses/'
 HEADERS = {'Authorization': f'OAuth {PRACTICUM_TOKEN}'}
 
@@ -25,6 +27,8 @@ HOMEWORK_VERDICTS = {
     'reviewing': 'Работа взята на проверку ревьюером.',
     'rejected': 'Работа проверена: у ревьюера есть замечания.'
 }
+
+logger = logging.getLogger(__name__)
 
 
 def check_tokens():
@@ -37,12 +41,12 @@ def check_tokens():
     }
     all_tokens_present = True
 
-    for name, value in tokens.items():
+    for env_name, env_value in tokens.items():
         # Если значение пустое, записываем ошибку в лог.
-        if not value:
-            logging.critical(
+        if not env_value:
+            logger.critical(
                 'Не задана переменная: %s',
-                name,
+                env_name,
             )
             all_tokens_present = False
 
@@ -59,34 +63,40 @@ def send_message(vk, message):
             random_id=random.randint(1, 100000),
         )
     except (vk_api.exceptions.ApiError, requests.RequestException) as error:
-        # Если отправить не получилось, записываем ошибку.
-        logging.error('Не удалось отправить сообщение в VK: %s', error)
+        # Записываем ошибку вместе со стеком вызовов.
+        logger.exception('Не удалось отправить сообщение в VK: %s', error)
         return False
 
-    # Если отправка прошла успешно, записываем это в лог.
-    logging.debug('Бот отправил сообщение: %s', message)
+    logger.debug('Бот отправил сообщение: %s', message)
     return True
 
 
 def get_api_answer(timestamp):
     """Получает данные о статусах домашних работ."""
+    request_params = {'from_date': timestamp}
+
     try:
         response = requests.get(
             ENDPOINT,
             headers=HEADERS,
-            params={'from_date': timestamp},
+            params=request_params,
             timeout=10,
         )
     except requests.RequestException as error:
-        # Добавляем понятное описание сетевой ошибки.
+        # Добавляем сведения о неудачном запросе.
         raise RuntimeError(
-            f'Не удалось обратиться к API Практикума: {error}'
+            f'Не удалось обратиться к API Практикума. '
+            f'Адрес: {ENDPOINT}. Параметры: {request_params}. '
+            f'Ошибка: {error}'
         ) from error
 
-    # Ожидаем от API именно код 200.
-    if response.status_code != 200:
+    # Проверяем код ответа сервера.
+    if response.status_code != HTTPStatus.OK:
         raise RuntimeError(
-            f'Эндпоинт {ENDPOINT} вернул код {response.status_code}.'
+            f'Ошибка ответа API Практикума. '
+            f'Адрес: {ENDPOINT}. Параметры: {request_params}. '
+            f'Код ответа: {response.status_code}. '
+            f'Тело ответа: {response.text}'
         )
 
     return response.json()
@@ -95,22 +105,34 @@ def get_api_answer(timestamp):
 def check_response(response):
     """Проверяет ответ API и возвращает список домашних работ."""
     if not isinstance(response, dict):
-        raise TypeError('Ответ API должен быть словарём.')
+        raise TypeError(
+            'Ответ API должен быть словарём, '
+            f'получен {type(response).__name__}.'
+        )
 
     # Проверяем, есть ли нужные ключи.
     for key in ('homeworks', 'current_date'):
         if key not in response:
             raise KeyError(f'В ответе API нет ключа "{key}".')
 
+    homeworks = response['homeworks']
+    current_date = response['current_date']
+
     # Домашние работы должны находиться в списке.
-    if not isinstance(response['homeworks'], list):
-        raise TypeError('Значение homeworks должно быть списком.')
+    if not isinstance(homeworks, list):
+        raise TypeError(
+            'Значение homeworks должно быть списком, '
+            f'получен {type(homeworks).__name__}.'
+        )
 
     # Временная метка должна быть целым числом.
-    if not isinstance(response['current_date'], int):
-        raise TypeError('Значение current_date должно быть целым числом.')
+    if not isinstance(current_date, int):
+        raise TypeError(
+            'Значение current_date должно быть целым числом, '
+            f'получен {type(current_date).__name__}.'
+        )
 
-    return response['homeworks']
+    return homeworks
 
 
 def parse_status(homework):
@@ -139,15 +161,13 @@ def main():
     """Запускает бота и проверяет статусы домашних работ."""
     logging.basicConfig(
         level=logging.DEBUG,
-        format='%(asctime)s [%(levelname)s] %(message)s',
-        handlers=[logging.StreamHandler(sys.stdout)],
+        format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+        handlers=(logging.StreamHandler(sys.stdout),),
     )
 
-    # Если нужных переменных нет, останавливаем программу.
     if not check_tokens():
         sys.exit(1)
 
-    # Подключаемся к VK.
     vk_session = vk_api.VkApi(token=VK_TOKEN)
     vk = vk_session.get_api()
 
@@ -157,44 +177,49 @@ def main():
 
     while True:
         try:
-            response = get_api_answer(timestamp)
-            homeworks = check_response(response)
+            response_content = get_api_answer(timestamp)
+            homeworks = check_response(response_content)
 
-            if not homeworks:
-                logging.debug('Новых статусов домашних работ нет.')
+            logger.debug(
+                'Домашних работ в ответе API: %s.', len(homeworks),
+            )
 
-            # Проверяем каждую работу из ответа.
+            all_messages_sent = True
+
             for homework in homeworks:
                 message = parse_status(homework)
                 homework_name = homework['homework_name']
 
                 if message == last_messages.get(homework_name):
-                    logging.debug(
+                    logger.debug(
                         'Статус работы "%s" не изменился.', homework_name,
                     )
                     continue
 
                 if not send_message(vk, message):
-                    # Прерываем отправку и повторим попытку позже.
+                    all_messages_sent = False
                     break
 
                 last_messages[homework_name] = message
-            else:
-                # Сдвигаем время, когда весь список обработан.
-                timestamp = response['current_date']
-                last_error = None
+
+            # При неудачной отправке повторим попытку позже.
+            if not all_messages_sent:
+                continue
+
+            # Весь список обработан — запоминаем время ответа.
+            timestamp = response_content['current_date']
+            last_error = None
 
         except Exception as error:
             message = f'Сбой в работе программы: {error}'
-            logging.error(message)
+            logger.exception(message)
 
-            # Повторяющуюся ошибку отправляем только один раз.
             if message != last_error and send_message(vk, message):
                 last_error = message
 
         finally:
-            # Ждём десять минут, даже если произошла ошибка.
-            time.sleep(RETRY_PERIOD)
+            # Пауза выполняется и после continue, и после ошибки.
+            time.sleep(RETRY_PERIOD_IN_SECONDS)
 
 
 if __name__ == '__main__':
